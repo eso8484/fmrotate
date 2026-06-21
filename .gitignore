@@ -1,0 +1,9 @@
+# Secrets & runtime state — NEVER commit these
+keys.json
+state.json
+state.json.tmp
+*.log
+
+# deps / misc
+node_modules/
+.DS_Store

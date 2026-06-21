@@ -1,0 +1,32 @@
+{
+  "port": 8787,
+  "host": "127.0.0.1",
+  "upstream": "https://cc.freemodel.dev",
+  "budget_usd": 10,
+  "threshold": 0.95,
+  "window_hours": 5,
+  "max_retries_per_request": 9,
+  "_comment_multiplier": "freemodel meters at ~0.30x Anthropic list price (promo credit). Calibrated 2026-06-21 against dashboard: our-$9.56 x 0.30 = $2.87 vs real $2.84. Retune if dashboard drifts from fmrotate status.",
+  "price_multiplier": 0.30,
+  "_comment_pricing": "USD per 1,000,000 tokens. Keyed by substring match on the request 'model' field (first match wins). Estimate only; reactive rotation is the real safety net. Tune freely.",
+  "pricing": [
+    { "match": "opus",   "input": 15.0, "output": 75.0, "cache_write": 18.75, "cache_read": 1.5 },
+    { "match": "sonnet", "input": 3.0,  "output": 15.0, "cache_write": 3.75,  "cache_read": 0.3 },
+    { "match": "haiku",  "input": 1.0,  "output": 5.0,  "cache_write": 1.25,  "cache_read": 0.1 }
+  ],
+  "fallback_pricing": { "input": 15.0, "output": 75.0, "cache_write": 18.75, "cache_read": 1.5 },
+  "_comment_rules": "If an upstream response matches any rule, the active key is marked exhausted and the request is retried on the next key. status: HTTP code. body: case-insensitive substring. Scoped to key-level auth/credit/quota failures so a no-credit OR invalid/expired key is skipped, while genuine 400s (e.g. 'prompt too long') and 5xx outages pass through untouched. Narrow after confirming freemodel's real error from relay.log.",
+  "exhaustion_rules": [
+    { "status": 401 },
+    { "status": 402 },
+    { "status": 403 },
+    { "status": 429 },
+    { "body": "insufficient" },
+    { "body": "credit" },
+    { "body": "quota" },
+    { "body": "exhausted" },
+    { "body": "balance" },
+    { "body": "not enough" },
+    { "body": "no credit" }
+  ]
+}

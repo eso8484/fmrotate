@@ -1,0 +1,14 @@
+[Unit]
+Description=fmrotate — freemodel.dev API key rotator for Claude Code
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.config/fmrotate/run.sh
+Restart=always
+RestartSec=2
+# stdout/stderr land in the journal; the relay also appends to relay.log
+
+[Install]
+WantedBy=default.target
