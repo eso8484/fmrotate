@@ -17,9 +17,18 @@ const ok = (c, m) => { if (c) { pass++; console.log(`  ✓ ${m}`); } else { fail
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // --- mock upstream: x-api-key containing "bad" → 402 credit error; else Anthropic-style SSE ---
+const flakyHits = {};
 const mock = http.createServer((req, res) => {
   const key = req.headers["x-api-key"] || "";
   let body = ""; req.on("data", (c) => (body += c)); req.on("end", () => {
+    if (key.includes("flaky")) {
+      flakyHits[key] = (flakyHits[key] || 0) + 1;
+      if (flakyHits[key] <= 2) { // 529 twice, then succeed
+        res.writeHead(529, { "content-type": "application/json" });
+        res.end(JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } }));
+        return;
+      }
+    }
     if (key.includes("bad")) {
       res.writeHead(402, { "content-type": "application/json" });
       res.end(JSON.stringify({ type: "error", error: { type: "insufficient_credit", message: "out of credit" } }));
@@ -121,6 +130,17 @@ async function main() {
     await sleep(4500); // wait out the 4s window
     const r3 = await fetch(RELAY_URL + "/v1/messages", msg(true));
     ok(r3.status === 200, "after window reset → 200 again");
+  });
+
+  console.log("\n[6] transient 529: back off and retry the SAME key (no rotation)");
+  await withRelay(mkDir(["flaky1", "good2"], { transient_backoff_ms: 30, transient_max_retries: 6 }), async () => {
+    const r = await fetch(RELAY_URL + "/v1/messages", msg(true));
+    const text = await r.text();
+    ok(r.status === 200, "eventually 200 after backing off through 529s");
+    ok(text.includes("message_stop"), "got the good SSE from the same key");
+    const s = await status();
+    ok(s.active_id === 1, "stayed on key#1 (did NOT rotate on 529)");
+    ok(s.keys.find((k) => k.id === 2).requests === 0, "key#2 was never touched");
   });
 
   console.log(`\n──────── ${pass} passed, ${fail} failed ────────\n`);

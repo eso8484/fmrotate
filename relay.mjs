@@ -181,26 +181,61 @@ function json(res, code, obj) {
   res.end(b);
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// First non-exhausted key in id order, skipping ones we've given up on this request.
+function pickActiveExcluding(excluded) {
+  resetExpired(state, config);
+  for (const k of keys) {
+    if (excluded.has(k.id)) continue;
+    if (!ensureKeyState(state, k.id).exhausted) return k;
+  }
+  return null;
+}
+
 async function proxy(req, res, bodyBuf) {
   // Extract model for pricing (best-effort).
   let model = "";
   try { model = JSON.parse(bodyBuf.toString()).model || ""; } catch {}
 
-  const maxRetries = Math.min(config.max_retries_per_request ?? keys.length, keys.length || 1);
-  let attempts = 0;
-  const tried = new Set();
+  // Transient overload (529/503/502) and network blips are NOT key exhaustion —
+  // they mean "upstream is busy, wait and retry", so we back off on the SAME key
+  // rather than burning through keys. Bounded so a global outage can't hang forever.
+  const transientStatuses = new Set(config.transient_rules ?? [502, 503, 529]);
+  const maxTransient = config.transient_max_retries ?? 6;
+  const baseBackoff = config.transient_backoff_ms ?? 600;
 
-  while (attempts < maxRetries) {
-    const key = pickActive(keys, state, config);
-    if (!key || tried.has(key.id)) {
+  const triedKeys = new Set();   // keys retired (out of credit) for THIS request
+  let totalTransient = 0;        // global transient-retry budget for THIS request
+  let lastErrStatus = 529, lastErrText = "";
+
+  // One AbortController for the whole request; client disconnect cancels the in-flight upstream call.
+  const ac = new AbortController();
+  req.on("close", () => ac.abort());
+
+  let guard = (keys.length || 1) + maxTransient + 4;
+  while (guard-- > 0) {
+    const key = pickActiveExcluding(triedKeys);
+    if (!key) {
       const retryMs = soonestResetMs(state, config);
       log(`ALL EXHAUSTED — 429, retry in ${Math.round(retryMs / 1000)}s`);
       res.writeHead(429, { "content-type": "application/json", "retry-after": String(Math.ceil(retryMs / 1000)) });
       res.end(JSON.stringify({ type: "error", error: { type: "fmrotate_all_keys_exhausted", message: `All ${keys.length} keys exhausted. Soonest reset in ${Math.round(retryMs / 1000)}s.` } }));
       return;
     }
-    tried.add(key.id);
-    attempts++;
+
+    // Back off and retry the SAME key; returns false (and surfaces) once the budget is spent.
+    const backoffOrGiveUp = async (label) => {
+      ensureKeyState(state, key.id).last_error = "transient: " + label;
+      totalTransient++;
+      if (totalTransient <= maxTransient) {
+        const wait = Math.min(baseBackoff * 2 ** (totalTransient - 1), 8000);
+        log(`TRANSIENT key#${key.id} ${label} — backoff ${wait}ms (${totalTransient}/${maxTransient})`);
+        await sleep(wait);
+        return true;
+      }
+      return false;
+    };
 
     const headers = {};
     for (const [h, v] of Object.entries(req.headers)) {
@@ -211,8 +246,6 @@ async function proxy(req, res, bodyBuf) {
     headers["accept-encoding"] = "identity"; // keep SSE/JSON parseable
 
     const url = config.upstream.replace(/\/$/, "") + req.url;
-    const ac = new AbortController();
-    req.on("close", () => ac.abort());
 
     let upstream;
     try {
@@ -223,28 +256,36 @@ async function proxy(req, res, bodyBuf) {
         signal: ac.signal,
       });
     } catch (e) {
-      log(`fetch error key#${key.id}: ${e.message}`);
-      // Network error: treat as transient, try next key.
-      ensureKeyState(state, key.id).last_error = "network: " + e.message;
-      continue;
+      if (ac.signal.aborted) { log(`client aborted key#${key.id}`); return; }
+      lastErrStatus = 529; lastErrText = JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "network: " + e.message } });
+      if (await backoffOrGiveUp(`network ${e.message}`)) continue;
+      break;
     }
 
     const status = upstream.status;
     const ctype = upstream.headers.get("content-type") || "";
 
-    // Errors (non-2xx): buffer (small) and decide rotate vs passthrough.
     if (status >= 400) {
       const text = await upstream.text();
+      lastErrStatus = status; lastErrText = text;
+
+      // 1) Transient overload/server hiccup → wait on the same key.
+      if (transientStatuses.has(status)) {
+        if (await backoffOrGiveUp(`status ${status}`)) continue;
+        break; // budget spent → surface below
+      }
+      // 2) Credit / auth / quota exhaustion → retire this key, rotate.
       const reason = matchesExhaustion(status, text);
       if (reason) {
-        markExhausted(key, `${reason} :: ${text.slice(0, 200)}`);
+        markExhausted(key, `${reason} :: ${text.slice(0, 160)}`);
         persist();
-        continue; // retry on next key — client sees nothing yet
+        triedKeys.add(key.id);
+        continue;
       }
-      // Genuine error (bad request, server error): forward as-is.
-      log(`passthrough error key#${key.id} status ${status}: ${text.slice(0, 200)}`);
+      // 3) Genuine error (bad request, etc.) → forward as-is.
+      log(`passthrough error key#${key.id} status ${status}: ${text.slice(0, 160)}`);
       const fwd = {};
-      upstream.headers.forEach((v, k) => { if (k.toLowerCase() !== "content-encoding" && k.toLowerCase() !== "content-length") fwd[k] = v; });
+      upstream.headers.forEach((v, k) => { const lk = k.toLowerCase(); if (lk !== "content-encoding" && lk !== "content-length") fwd[k] = v; });
       const b = Buffer.from(text);
       fwd["content-length"] = b.length;
       res.writeHead(status, fwd);
@@ -287,10 +328,14 @@ async function proxy(req, res, bodyBuf) {
     return;
   }
 
-  // Exhausted retries.
-  const retryMs = soonestResetMs(state, config);
-  res.writeHead(429, { "content-type": "application/json", "retry-after": String(Math.ceil(retryMs / 1000)) });
-  res.end(JSON.stringify({ type: "error", error: { type: "fmrotate_exhausted_retries", message: "Exhausted all keys for this request." } }));
+  // Fell through: sustained transient overload. Surface the last upstream error so
+  // the client (which has its own retry) can try again later.
+  log(`giving up after ${totalTransient} transient retries — returning ${lastErrStatus}`);
+  if (!res.headersSent) {
+    const b = Buffer.from(lastErrText || JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Upstream overloaded; fmrotate backed off but capacity did not recover." } }));
+    res.writeHead(lastErrStatus || 529, { "content-type": "application/json", "content-length": b.length });
+    res.end(b);
+  }
 }
 
 function safeJSON(t) { try { return JSON.parse(t); } catch { return null; } }
