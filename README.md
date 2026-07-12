@@ -3,10 +3,10 @@
 **Automatic API-key rotation for Claude Code (and any Anthropic-compatible proxy).**
 
 `fmrotate` is a tiny zero-dependency local relay that sits between Claude Code and an
-upstream API (built for [freemodel.dev](https://freemodel.dev), which gives ~$10 of
-credit per 5-hour window per key). It watches how much credit each key has burned and,
-when a key nears its limit, **transparently switches to the next key** — so your session
-never stalls. Give it up to N keys; it cycles `1 → 2 → … → N → 1`, and each key
+upstream API (built for [freemodel.dev](https://freemodel.dev), which gives ~$8 of
+credit per rolling 5-hour window per key). It watches how much credit each key has burned
+and, when a key nears its limit, **transparently switches to the next key** — so your
+session never stalls. Give it up to N keys; it cycles `1 → 2 → … → N → 1`, and each key
 automatically becomes available again once its 5-hour window resets.
 
 ```
@@ -27,11 +27,29 @@ Claude Code is simply pointed at `http://127.0.0.1:8787` instead of the upstream
 
 1. **Proactive (accounting).** The relay parses the `usage` block out of each response
    (input/output/cache tokens), multiplies by a price table, and tracks `$ used` per key.
-   At **95%** of the per-key budget it marks the key spent and moves to the next.
-2. **Reactive (backstop).** If the upstream returns an out-of-credit / auth / quota error
-   (`401/402/403/429` or a body mentioning credit/insufficient/quota/…), the relay marks
-   that key spent and **retries the same request on the next key** — invisibly. This is
-   what handles a key that has **zero credit from the start**.
+   At **95%** of the per-key budget (i.e. **$7.60** of $8) it marks the key spent and moves on.
+2. **Reactive (backstop).** Every upstream `>=400` is **classified**, and only a genuine
+   *per-key credit* failure rotates. This is what handles a key with **zero credit from the start**.
+
+### Error classification (why it won't nuke your whole pool)
+
+The relay never rotates on a bare status code. It sorts each error into one of four kinds:
+
+| kind | example | action |
+|---|---|---|
+| **transient** | `529 Overloaded`, `503/502`, `429` rate-limit, network blip | back off and **retry the *same* key** (honors `Retry-After`); never benches a key |
+| **gate** | `403 "restricted to the official Claude Code client"`, `"please upgrade your Claude Code client"` | **surface to the client, bench nothing** — see below |
+| **credit** | `401 "Insufficient balance"`, body with `insufficient`/`credit`/`quota`/… (or an empty-body `401/402`) | mark this key spent, **rotate + retry** on the next key |
+| **passthrough** | `400 bad request`, any other error | forward untouched |
+
+**Why `gate` is a separate kind — and the bug it fixes.** freemodel sometimes rejects a
+request based on the *client* (e.g. it wants the official Claude Code, or a newer version).
+That `403` is identical on **every** key, so treating it as "this key is out of credit"
+made fmrotate cascade through *all* keys in seconds and report "all keys exhausted" while
+every balance was still full. Gates are now surfaced to you (so you can, e.g., update Claude
+Code) and **never** mark a key. As a belt-and-suspenders guard, `max_bench_per_request`
+caps how many keys any single request may bench (default **2**), so no one request can ever
+retire the whole pool again.
 
 Genuine errors (a malformed `400`, an upstream `5xx` outage) are passed straight through.
 
@@ -84,12 +102,16 @@ fmrotate — ● relay live  | budget $10/key  threshold 95%  active: key#1
 |---|---|
 | `port` / `host` | where the relay listens (default `127.0.0.1:8787`) |
 | `upstream` | the real API base (default `https://cc.freemodel.dev`) |
-| `budget_usd` | credit per key per window (default `10`) |
+| `budget_usd` | credit per key per window (default `8`) |
 | `threshold` | rotate at this fraction of budget (default `0.95`) |
 | `window_hours` | how long until a spent key resets (default `5`) |
 | `pricing` / `fallback_pricing` | $ per 1M tokens, matched on the request `model` |
 | `price_multiplier` | scales all prices — **calibration knob** (see below) |
-| `exhaustion_rules` | status codes / body substrings that mean "this key is done" |
+| `transient_rules` | statuses meaning "busy/rate-limited, retry same key" (`429/502/503/529`) |
+| `gate_rules` | body substrings for request-level client gates → **surfaced, never rotated on** |
+| `exhaustion_rules` | body substrings that mean "this key is out of credit" → rotate |
+| `credit_empty_body_statuses` | statuses (`401/402`) that mean credit-exhaustion when the body is empty |
+| `max_bench_per_request` | max keys one request may retire — anti-cascade guard (default `2`) |
 
 ### ⚠️ Calibrate `price_multiplier` to your provider
 

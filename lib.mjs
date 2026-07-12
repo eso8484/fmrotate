@@ -40,6 +40,7 @@ export function loadState() {
 
 // Atomic write: tmp file + rename (rename is atomic on the same filesystem).
 export function saveState(state) {
+  if ("active_index" in state) delete state.active_index; // drop legacy field; active_id is canonical
   const tmp = STATE_PATH + ".tmp";
   writeFileSync(tmp, JSON.stringify(state, null, 2));
   renameSync(tmp, STATE_PATH);

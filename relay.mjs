@@ -33,13 +33,40 @@ function persist() {
   try { saveState(state); } catch (e) { log("WARN saveState failed:", e.message); }
 }
 
-function matchesExhaustion(status, bodyText) {
+function bodyMatches(rules, bodyText) {
   const body = (bodyText || "").toLowerCase();
-  for (const rule of config.exhaustion_rules || []) {
-    if (rule.status && status === rule.status) return `status ${status}`;
-    if (rule.body && body.includes(rule.body.toLowerCase())) return `body~"${rule.body}"`;
+  for (const rule of rules || []) {
+    if (rule.body && body.includes(rule.body.toLowerCase())) return rule.body;
   }
   return null;
+}
+
+// Classify an upstream >=400 response so we rotate ONLY on genuine per-key credit
+// exhaustion. The costly historical bug: a request-level gate (freemodel's "must be the
+// official Claude Code client" / "please upgrade") is identical on EVERY key, so treating
+// it as exhaustion cascade-nuked the whole pool in seconds. Kinds:
+//   transient   — upstream busy / rate-limited (529/503/502/429). Back off, retry SAME key.
+//   gate        — request-level rejection. Surface it; NEVER bench a key.
+//   credit      — this key is genuinely out of credit. Bench it, rotate, retry next key.
+//   passthrough — any other error (bad request, etc.). Forward untouched.
+// Order matters: transient → gate → credit → passthrough (gate/credit phrase sets are disjoint).
+function classifyError(status, bodyText) {
+  const transient = new Set(config.transient_rules ?? [429, 502, 503, 529]);
+  if (transient.has(status)) return { kind: "transient", why: `status ${status}` };
+
+  const gate = bodyMatches(config.gate_rules, bodyText);
+  if (gate) return { kind: "gate", why: `gate~"${gate}" (status ${status})` };
+
+  const credit = bodyMatches(config.exhaustion_rules, bodyText);
+  if (credit) return { kind: "credit", why: `credit~"${credit}" (status ${status})` };
+
+  // freemodel sometimes returns a terse balance error: 401/402 with an empty body.
+  const emptyStatuses = new Set(config.credit_empty_body_statuses ?? [401, 402]);
+  if (emptyStatuses.has(status) && (bodyText || "").trim().length <= 2) {
+    return { kind: "credit", why: `status ${status} (empty body → balance)` };
+  }
+
+  return { kind: "passthrough", why: `status ${status}` };
 }
 
 function markExhausted(key, reason) {
@@ -181,6 +208,32 @@ function json(res, code, obj) {
   res.end(b);
 }
 
+// Forward an upstream error response verbatim to the client (drop encoding/length so we
+// can resend the decoded body). Used for gate / passthrough / bench-cap surfacing.
+function forwardError(res, upstream, status, text) {
+  if (res.headersSent) { try { res.end(); } catch {} return; }
+  const fwd = {};
+  upstream.headers.forEach((v, k) => {
+    const lk = k.toLowerCase();
+    // We re-send a single decoded buffer with our own Content-Length, so drop the upstream
+    // framing headers — leaving transfer-encoding alongside content-length is illegal HTTP.
+    if (lk !== "content-encoding" && lk !== "content-length" && lk !== "transfer-encoding") fwd[k] = v;
+  });
+  const b = Buffer.from(text);
+  fwd["content-length"] = b.length;
+  res.writeHead(status, fwd);
+  res.end(b);
+}
+
+// Retry-After may be seconds (number) or an HTTP date. Returns ms (0 if absent/unparseable).
+function parseRetryAfterMs(h) {
+  if (!h) return 0;
+  const secs = Number(h);
+  if (Number.isFinite(secs)) return Math.max(0, secs * 1000);
+  const at = Date.parse(h);
+  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : 0;
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // First non-exhausted key in id order, skipping ones we've given up on this request.
@@ -198,12 +251,18 @@ async function proxy(req, res, bodyBuf) {
   let model = "";
   try { model = JSON.parse(bodyBuf.toString()).model || ""; } catch {}
 
-  // Transient overload (529/503/502) and network blips are NOT key exhaustion —
-  // they mean "upstream is busy, wait and retry", so we back off on the SAME key
-  // rather than burning through keys. Bounded so a global outage can't hang forever.
-  const transientStatuses = new Set(config.transient_rules ?? [502, 503, 529]);
+  // Transient overload/rate-limit (529/503/502/429) and network blips are NOT key
+  // exhaustion — they mean "upstream is busy, wait and retry", so we back off on the SAME
+  // key rather than burning through keys. Bounded so a global outage can't hang forever.
+  // (classifyError() reads config.transient_rules for the status set.)
   const maxTransient = config.transient_max_retries ?? 6;
   const baseBackoff = config.transient_backoff_ms ?? 600;
+
+  // Anti-cascade guard: hard ceiling on how many keys ONE request may bench. Even if a
+  // global error slips past gate_rules but matches a credit keyword, it can never nuke
+  // the whole pool again — we stop and surface the error instead.
+  const maxBench = config.max_bench_per_request ?? 2;
+  let benched = 0;
 
   const triedKeys = new Set();   // keys retired (out of credit) for THIS request
   let totalTransient = 0;        // global transient-retry budget for THIS request
@@ -225,11 +284,13 @@ async function proxy(req, res, bodyBuf) {
     }
 
     // Back off and retry the SAME key; returns false (and surfaces) once the budget is spent.
-    const backoffOrGiveUp = async (label) => {
+    // explicitMs (from a Retry-After header) sets a floor on the wait, capped at 15s.
+    const backoffOrGiveUp = async (label, explicitMs = 0) => {
       ensureKeyState(state, key.id).last_error = "transient: " + label;
       totalTransient++;
       if (totalTransient <= maxTransient) {
-        const wait = Math.min(baseBackoff * 2 ** (totalTransient - 1), 8000);
+        const expo = Math.min(baseBackoff * 2 ** (totalTransient - 1), 8000);
+        const wait = Math.min(Math.max(expo, explicitMs), 15000);
         log(`TRANSIENT key#${key.id} ${label} — backoff ${wait}ms (${totalTransient}/${maxTransient})`);
         await sleep(wait);
         return true;
@@ -268,28 +329,41 @@ async function proxy(req, res, bodyBuf) {
     if (status >= 400) {
       const text = await upstream.text();
       lastErrStatus = status; lastErrText = text;
+      const cls = classifyError(status, text);
 
-      // 1) Transient overload/server hiccup → wait on the same key.
-      if (transientStatuses.has(status)) {
-        if (await backoffOrGiveUp(`status ${status}`)) continue;
+      // 1) Transient (busy / rate-limited) → wait on the SAME key, honoring Retry-After.
+      if (cls.kind === "transient") {
+        const ra = parseRetryAfterMs(upstream.headers.get("retry-after"));
+        if (await backoffOrGiveUp(cls.why, ra)) continue;
         break; // budget spent → surface below
       }
-      // 2) Credit / auth / quota exhaustion → retire this key, rotate.
-      const reason = matchesExhaustion(status, text);
-      if (reason) {
-        markExhausted(key, `${reason} :: ${text.slice(0, 160)}`);
+
+      // 2) Request-level gate (client version / "must be official Claude Code"). This is
+      //    NOT per-key — every key returns the identical error — so rotating would
+      //    cascade-nuke the whole pool. Surface it to the client; bench nothing.
+      if (cls.kind === "gate") {
+        log(`GATE key#${key.id} ${cls.why} — surfacing, NOT rotating: ${text.slice(0, 160)}`);
+        forwardError(res, upstream, status, text);
+        return;
+      }
+
+      // 3) Genuine per-key credit exhaustion → retire this key, rotate, retry next key.
+      if (cls.kind === "credit") {
+        if (benched >= maxBench) {
+          log(`BENCH CAP ${benched}/${maxBench} — "${cls.why}" looks global, surfacing instead of nuking the pool: ${text.slice(0, 160)}`);
+          forwardError(res, upstream, status, text);
+          return;
+        }
+        markExhausted(key, `${cls.why} :: ${text.slice(0, 160)}`);
         persist();
         triedKeys.add(key.id);
+        benched++;
         continue;
       }
-      // 3) Genuine error (bad request, etc.) → forward as-is.
+
+      // 4) Passthrough (bad request, unknown error) → forward as-is.
       log(`passthrough error key#${key.id} status ${status}: ${text.slice(0, 160)}`);
-      const fwd = {};
-      upstream.headers.forEach((v, k) => { const lk = k.toLowerCase(); if (lk !== "content-encoding" && lk !== "content-length") fwd[k] = v; });
-      const b = Buffer.from(text);
-      fwd["content-length"] = b.length;
-      res.writeHead(status, fwd);
-      res.end(b);
+      forwardError(res, upstream, status, text);
       return;
     }
 
@@ -324,7 +398,14 @@ async function proxy(req, res, bodyBuf) {
 
     const usage = isSSE ? usageFromSSE(captured) : usageFromJSON(safeJSON(captured));
     if (usage) account(key, model, usage);
-    else log(`no usage parsed key#${key.id} (status ${status}, ctype ${ctype})`);
+    else {
+      // freemodel's newer gate arrives as a 200 with the denial *in the body* (no usage
+      // block). It's harmless to accounting (nothing is charged, no key is benched), but
+      // log it clearly as a gate so it's not mistaken for a silent failure.
+      const gate = bodyMatches(config.gate_rules, captured);
+      if (gate) log(`GATE key#${key.id} 200-body gate~"${gate}" — served through, NOT rotating (no charge, no bench)`);
+      else log(`no usage parsed key#${key.id} (status ${status}, ctype ${ctype})`);
+    }
     return;
   }
 
